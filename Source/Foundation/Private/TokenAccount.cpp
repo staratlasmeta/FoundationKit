@@ -29,7 +29,7 @@ void UTokenAccount::Update()
 	FRequestData* accountRequest = FRequestUtils::RequestTokenAccount(AccountData.Pubkey, AccountData.Mint);
 	accountRequest->Callback.BindLambda([this](FJsonObject& data)
 	{
-		if(TSharedPtr<FJsonObject> result = data.GetObjectField("result"))
+		if(TSharedPtr<FJsonObject> result = data.GetObjectField(TEXT("result")))
 		{
 			FTokenBalanceDataJson jsonData;
 			FJsonObjectConverter::JsonObjectToUStruct(result.ToSharedRef(), &jsonData);

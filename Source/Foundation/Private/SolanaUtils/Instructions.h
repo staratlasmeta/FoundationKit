@@ -17,7 +17,7 @@ Author: Jon Sawler
 */
 #pragma once
 #include "Crypto/Base58.h"
-#include "SolanaUtils/Utils/Types.h"
+#include "SolanaUtils/Utils/SolanaTypes.h"
 
 struct FAccount;
 

@@ -23,7 +23,7 @@ Contributers: Daniele Calanna, Federico Arona
 #include "JsonObjectConverter.h"
 #include "Network/RequestUtils.h"
 #include "Utils/TransactionUtils.h"
-#include "SolanaUtils/Utils/Types.h"
+#include "SolanaUtils/Utils/SolanaTypes.h"
 
 UWallet::UWallet()
 {
@@ -120,7 +120,7 @@ void UWallet::UpdateAllTokenAccounts()
 		request->Callback.BindLambda([this](const FJsonObject& data)
 		{
 			TokenAccounts.Empty();
-			if(TSharedPtr<FJsonObject> result = data.GetObjectField("result"))
+			if(TSharedPtr<FJsonObject> result = data.GetObjectField(TEXT("result")))
 			{
 				FTokenAccountArrayJson jsonData;
 				FJsonObjectConverter::JsonObjectToUStruct(result.ToSharedRef(), &jsonData);

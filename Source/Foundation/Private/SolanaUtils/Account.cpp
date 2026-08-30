@@ -19,7 +19,7 @@ Contributers: Daniele Calanna, Riccardo Torrisi
 
 #include "SolanaUtils/Account.h"
 
-#include "SolanaUtils/Utils/Types.h"
+#include "SolanaUtils/Utils/SolanaTypes.h"
 #include "Crypto/Base58.h"
 #include "Crypto/CryptoUtils.h"
 
@@ -32,6 +32,21 @@ FAccount::FAccount()
 TArray<uint8> FAccount::Sign(const TArray<uint8>& Transaction)
 {
 	TArray<uint8> Signature;
+	bool bHasKey = PrivateKeyData.Num() == PrivateKeySize;
+	if (bHasKey)
+	{
+		bHasKey = false;
+		for (int32 i = 0; i < PublicKeySize; i++)
+		{
+			if (PrivateKeyData[i] != 0) { bHasKey = true; break; }
+		}
+	}
+	if (!bHasKey)
+	{
+		// An all-zero seed is a publicly known key. Refuse rather than produce a "valid" signature
+		// under it (see F5 in the 2026-08 audit).
+		return Signature;
+	}
 	Signature.SetNum(PrivateKeySize);
 	TArray<uint8> Message;
 	FCryptoUtils::SignMessage(Signature, Transaction, PrivateKeyData);
@@ -59,29 +74,36 @@ FAccount FAccount::FromSeed( const TArray<uint8>& Seed )
 
 FAccount FAccount::FromPrivateKey(const FString& privateKey)
 {
-	FAccount newAccount;
-
-	newAccount.PrivateKey = privateKey;
-	newAccount.PrivateKeyData = FBase58::DecodeBase58(privateKey);
-
-	for(int i = 0; i < PublicKeySize; i++)
+	const TArray<uint8> Decoded = FBase58::DecodeBase58(privateKey);
+	if (Decoded.Num() != PrivateKeySize)
 	{
-		newAccount.PublicKeyData[i] = newAccount.PrivateKeyData[i + PublicKeySize];
+		// Not a Solana secret key (64 bytes: seed || public key). Return an account with no key
+		// material rather than one padded into a key nobody controls (F8 in the 2026-08 audit).
+		return FAccount();
 	}
-
-	newAccount.PublicKey = FBase58::EncodeBase58(newAccount.PublicKeyData.GetData(), newAccount.PublicKeyData.Num());
-
-	return newAccount;
+	return FromPrivateKey(Decoded);
 }
 
 FAccount FAccount::FromPrivateKey( const TArray<uint8>& PrivateKey )
 {
 	FAccount newAccount;
+	if (PrivateKey.Num() != PrivateKeySize)
+	{
+		return newAccount;
+	}
 
-	newAccount.PrivateKeyData = PrivateKey;
+	// Derive the public half from the SEED instead of trusting bytes 32..63: the embedded ed25519
+	// sign() hashes the public half it is given, so a key with a mismatched public half yields
+	// signatures that leak the scalar across two messages (F13 in the 2026-08 audit). Deriving
+	// also rejects a corrupted import that would otherwise "own" an address it cannot sign for.
+	TArray<uint8> Seed(PrivateKey.GetData(), PublicKeySize);
+	FCryptoUtils::GenerateKeyPair(Seed, newAccount.PublicKeyData, newAccount.PrivateKeyData);
 	for(int i = 0; i < PublicKeySize; i++)
 	{
-		newAccount.PublicKeyData[i] = PrivateKey[i + PublicKeySize];
+		if (newAccount.PublicKeyData[i] != PrivateKey[i + PublicKeySize])
+		{
+			return FAccount(); // seed and public half disagree: not a real Solana keypair
+		}
 	}
 
 	newAccount.PublicKey = FBase58::EncodeBase58(newAccount.PublicKeyData.GetData(), newAccount.PublicKeyData.Num());

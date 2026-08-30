@@ -19,7 +19,7 @@ Contributers: Daniele Calanna, Riccardo Torrisi, Federico Arona
 
 #include "SolanaUtils/Mnemonic.h"
 
-#include "SolanaUtils/Utils/Types.h"
+#include "SolanaUtils/Utils/SolanaTypes.h"
 #include "Crypto/CryptoUtils.h"
 #include "SolanaUtils/Utils/HardcodedWordList.h"
 

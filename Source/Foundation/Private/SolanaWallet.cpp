@@ -85,7 +85,7 @@ bool USolanaWallet::SetSaveSlotName(FString NewSaveSlotName)
 	if (bDoesWalletSaveExits && !bDeleted)
 	{
 		const UWalletSaveData* SaveData = Cast<UWalletSaveData>(UGameplayStatics::LoadGameFromSlot(USolanaWalletManager::GetSlotNamePath(SaveSlotName), 0));
-		if (!ensureAlways(IsValid(SaveData))) { return false; }
+		if (!IsValid(SaveData)) { return false; } // corrupt / foreign .sav on disk is not a programming error
 
 		PublicKeys = SaveData->PublicKeys;
 		for (const auto& PublicKey : PublicKeys)
@@ -166,7 +166,13 @@ bool USolanaWallet::SetPassword(FString NewPassword)
 		return false;
 	}
 
-	// TODO: check password length and symbols
+	// A wallet encrypted under an empty password has an all-zero key: plaintext on disk (F2 in the
+	// 2026-08 audit). Eight is a floor, not a recommendation; the PBKDF2 in CryptoUtils does the
+	// stretching, but no stretching helps an empty string.
+	if (NewPassword.Len() < 8)
+	{
+		return false;
+	}
 
 	CurrentPassword = NewPassword;
 
@@ -190,6 +196,12 @@ bool USolanaWallet::SaveWallet()
 		CurrentSaveData->Accounts.Add(Account->AccountData);
 	}
 
+	if (CurrentPassword.IsEmpty())
+	{
+		// Reachable from SetSaveSlotName / LockWallet(true) / Blueprint before SetPassword. Never
+		// write a wallet that is encrypted under the all-zero key.
+		return false;
+	}
 	UWalletSaveData* SaveData = NewObject<UWalletSaveData>();
 
 	FMemoryWriter MemWriter(SaveData->Data);
@@ -199,6 +211,11 @@ bool USolanaWallet::SaveWallet()
 
 	CurrentSaveData->Serialize(Ar);
 	SaveData->Data = FCryptoUtils::EncryptAES128GCM(SaveData->Data, CurrentPassword);
+	if (SaveData->Data.Num() == 0)
+	{
+		// Encryption failed (RNG / KDF / cipher). Writing an empty file would destroy the wallet.
+		return false;
+	}
 	SaveData->PublicKeys = PublicKeys;
 	return UGameplayStatics::SaveGameToSlot(SaveData, USolanaWalletManager::GetSlotNamePath(SaveSlotName), 0);
 }
@@ -224,13 +241,19 @@ bool USolanaWallet::UnlockWallet(FString Password, FText& FailReason)
 	}
 
 	UWalletSaveData* SaveData = Cast<UWalletSaveData>(UGameplayStatics::LoadGameFromSlot(USolanaWalletManager::GetSlotNamePath(SaveSlotName), 0));
-	if (!ensureAlways(IsValid(SaveData)))
+	if (!IsValid(SaveData)) // a corrupt or foreign .sav is a user-facing error, not an ensure
 	{
 		FailReason = NSLOCTEXT("Foundation", "SolanaWallet_UnlockWallet_InvalidData", "Invalid Data.");
 		return false;
 	}
 
 	SaveData->Data = FCryptoUtils::DecryptAES128GCM(SaveData->Data, Password);
+	if (SaveData->Data.Num() == 0)
+	{
+		// Authenticated decryption failed: wrong password, or the file was tampered with.
+		FailReason = NSLOCTEXT("Foundation", "SolanaWallet_UnlockWallet_InvalidPassword", "Invalid Password");
+		return false;
+	}
 
 	FMemoryReader MemReader(SaveData->Data);
 
@@ -251,7 +274,25 @@ bool USolanaWallet::UnlockWallet(FString Password, FText& FailReason)
 	PublicKeys.Empty();
 	for (int32 i = 0; i < CurrentSaveData->Accounts.Num(); ++i)
 	{
-		const FAccount& AccountData = CurrentSaveData->Accounts[i];
+		// Only the base58 strings are UPROPERTY(SaveGame); the raw key byte arrays come back from
+		// the archive as the constructor's zeros. Without this, every account signs with an
+		// all-zero seed after a restart (F5 in the 2026-08 audit). Rebuild the bytes from the
+		// strings, keeping the saved name / derivation index.
+		FAccount& AccountData = CurrentSaveData->Accounts[i];
+		if (!AccountData.PrivateKey.IsEmpty())
+		{
+			FAccount Rebuilt = FAccount::FromPrivateKey(AccountData.PrivateKey);
+			Rebuilt.Name = AccountData.Name;
+			Rebuilt.GenIndex = AccountData.GenIndex;
+			AccountData = Rebuilt;
+		}
+		else if (!AccountData.PublicKey.IsEmpty())
+		{
+			FAccount Rebuilt = FAccount::FromPublicKey(AccountData.PublicKey);
+			Rebuilt.Name = AccountData.Name;
+			Rebuilt.GenIndex = AccountData.GenIndex;
+			AccountData = Rebuilt;
+		}
 		const FString& PublicKey = AccountData.PublicKey;
 		UWalletAccount* Account;
 		if (UWalletAccount* const* AccountPtr = Accounts.Find(PublicKey))

@@ -21,7 +21,7 @@ Author: Jon Sawler
 #include "SolanaUtils/Account.h"
 #include "Crypto/Base58.h"
 #include "Crypto/CryptoUtils.h"
-#include "SolanaUtils/Utils/Types.h"
+#include "SolanaUtils/Utils/SolanaTypes.h"
 
 constexpr int32 SystemProgramIndex_CreateAccount = 0;
 constexpr int32 SystemProgramIndex_Transfer = 2;
