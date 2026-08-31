@@ -176,10 +176,11 @@ bool USolanaWallet::SetPassword(FString NewPassword)
 
 	CurrentPassword = NewPassword;
 
-	// Save the wallet with the new password.
-	SaveWallet();
-
-	return true;
+	// Persist under the new password, and TELL THE CALLER if that failed - otherwise a failed
+	// password change leaves the file on disk encrypted under the OLD password while this
+	// reports success (review P1b). The new password stays set in memory so a caller can fix
+	// the underlying problem (e.g. set a save slot) and save again.
+	return SaveWallet();
 }
 
 bool USolanaWallet::SaveWallet()
@@ -323,7 +324,15 @@ void USolanaWallet::LockWallet(bool bSaveWallet)
 
 	if (bSaveWallet)
 	{
-		SaveWallet();
+		// Fail CLOSED. Locking clears the mnemonic and every private key below; if the save did
+		// not actually land (no password yet, no slot, RNG/KDF/cipher/disk failure) that wipe
+		// destroys the only copy of the keys (review P1a). Refuse to lock instead - the wallet
+		// stays unlocked and the caller can observe it via IsWalletLocked(). An explicit
+		// LockWallet(false) remains the way to deliberately discard unsaved state.
+		if (!SaveWallet())
+		{
+			return;
+		}
 	}
 
 	if (IsValid(CurrentSaveData))
@@ -350,6 +359,12 @@ void USolanaWallet::WipeWallet()
 {
 	LockWallet(false);
 	UGameplayStatics::DeleteGameInSlot(USolanaWalletManager::GetSlotNamePath(SaveSlotName), 0);
+	// A wiped wallet is EMPTY. LockWallet strips key material but keeps the accounts registered,
+	// so without this the next import landed at index 1 behind a keyless ghost of the old account
+	// at index 0 - which consumers reading "the wallet's account" then picked, displaying the old
+	// address and failing every signature.
+	Accounts.Empty();
+	PublicKeys.Empty();
 	bLocked = false;
 	OnWalletWiped.Broadcast(this);
 }
@@ -479,7 +494,16 @@ UWalletAccount* USolanaWallet::ImportAccountFromPrivateKey(FString PrivateKey)
 	{
 		Account->AccountData = FAccount::FromPrivateKey(PrivateKey);
 	}
-	
+
+	// A rejected key (wrong length, non-base58, seed/public mismatch) comes back as an empty
+	// FAccount. Registering it anyway used to add a keyless account under an empty public key -
+	// the import LOOKED like it did nothing while corrupting the wallet's account map (review
+	// P2). Refuse instead; callers get null and the wallet state is untouched.
+	if (Account->AccountData.PublicKey.IsEmpty())
+	{
+		return nullptr;
+	}
+
 	Accounts.Add(Account->AccountData.PublicKey, Account);
 	PublicKeys.Add(Account->AccountData.PublicKey);
 	return Account;

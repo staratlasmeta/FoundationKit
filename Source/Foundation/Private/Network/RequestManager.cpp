@@ -79,17 +79,17 @@ void FRequestManager::OnResponse(FHttpRequestPtr Request, FHttpResponsePtr Respo
 		if(!ParsedJSON->TryGetObjectField(TEXT("error"), outObject))
 		{
 			int id = ParsedJSON->GetIntegerField(TEXT("id"));
-            if( PendingRequests.Num() > 0 )
-            {
-            	FRequestData* const* Found = PendingRequests.FindByPredicate([&](FRequestData* data){return data->Id == id;});
-            	FRequestData* request = Found ? *Found : nullptr; // an unknown id (hostile RPC) must not deref null
-            	if(request)
-            	{
-            		request->Callback.Execute(*ParsedJSON);
-            		PendingRequests.Remove(request);
-            		delete request;
-            	}
-            }
+			if( PendingRequests.Num() > 0 )
+			{
+				FRequestData* const* Found = PendingRequests.FindByPredicate([&](FRequestData* data){return data->Id == id;});
+				FRequestData* request = Found ? *Found : nullptr; // an unknown id (hostile RPC) must not deref null
+				if(request)
+				{
+					request->Callback.Execute(*ParsedJSON);
+					PendingRequests.Remove(request);
+					delete request;
+				}
+			}
 		}
 		else
 		{
