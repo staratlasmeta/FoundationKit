@@ -318,20 +318,20 @@ bool USolanaWallet::UnlockWallet(FString Password, FText& FailReason)
 	return true;
 }
 
-void USolanaWallet::LockWallet(bool bSaveWallet)
+bool USolanaWallet::LockWallet(bool bSaveWallet)
 {
-	if (IsWalletLocked()) { return; }
+	if (IsWalletLocked()) { return true; }
 
 	if (bSaveWallet)
 	{
 		// Fail CLOSED. Locking clears the mnemonic and every private key below; if the save did
 		// not actually land (no password yet, no slot, RNG/KDF/cipher/disk failure) that wipe
-		// destroys the only copy of the keys (review P1a). Refuse to lock instead - the wallet
-		// stays unlocked and the caller can observe it via IsWalletLocked(). An explicit
-		// LockWallet(false) remains the way to deliberately discard unsaved state.
+		// destroys the only copy of the keys (review P1a). Refuse to lock instead - the return
+		// value tells the caller directly (review pass 2), and IsWalletLocked() agrees. An
+		// explicit LockWallet(false) remains the way to deliberately discard unsaved state.
 		if (!SaveWallet())
 		{
-			return;
+			return false;
 		}
 	}
 
@@ -353,6 +353,7 @@ void USolanaWallet::LockWallet(bool bSaveWallet)
 
 	bLocked = true;
 	OnWalletLocked.Broadcast(this);
+	return true;
 }
 
 void USolanaWallet::WipeWallet()
@@ -365,6 +366,13 @@ void USolanaWallet::WipeWallet()
 	// address and failing every signature.
 	Accounts.Empty();
 	PublicKeys.Empty();
+	// Rebuild the COMPLETE empty-wallet state, exactly as the constructor does. LockWallet(false)
+	// marked CurrentSaveData as garbage and nulled it; leaving it null made the postcondition a
+	// lie (review pass 2 P1): SaveWallet() always failed, and SetDerivationPath / InitMnemonic /
+	// GenerateAccountFromGenIndex dereferenced null. After this, create / restore / import and
+	// SaveWallet all work again in the same slot.
+	CurrentSaveData = NewObject<UWalletData>();
+	CurrentPassword.Empty();
 	bLocked = false;
 	OnWalletWiped.Broadcast(this);
 }

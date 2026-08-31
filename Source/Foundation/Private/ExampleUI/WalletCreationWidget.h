@@ -85,6 +85,13 @@ public:
 	UPROPERTY(BlueprintAssignable)
 	FOnWalletCreated OnWalletCreated;
 
+	// Broadcast instead of OnWalletCreated when the wallet could not be persisted (password
+	// rejected, or a crypto / disk failure in SaveWallet). The wallet was NOT created on disk;
+	// UI must not proceed as if it was.
+	DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnWalletCreationFailed);
+	UPROPERTY(BlueprintAssignable)
+	FOnWalletCreationFailed OnWalletCreationFailed;
+
 protected:
 	
 	UPROPERTY(Transient)

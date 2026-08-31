@@ -11,10 +11,19 @@
 
 #include "Crypto/CryptoUtils.h"
 #include "Crypto/Base58.h"
+#include "Kismet/GameplayStatics.h"
+#include "Serialization/ObjectAndNameAsStringProxyArchive.h"
 #include "SolanaUtils/Account.h"
 #include "SolanaUtils/Utils/SolanaTypes.h"
 #include "SolanaWallet.h"
+#include "SolanaWalletManager.h"
 #include "WalletAccount.h"
+
+#define UI UI_ST
+THIRD_PARTY_INCLUDES_START
+#include <openssl/evp.h>
+THIRD_PARTY_INCLUDES_END
+#undef UI
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -41,6 +50,59 @@ namespace FoundationSecurityTestHelpers
 			Seed[i] = static_cast<uint8>(i + 1);
 		}
 		return Seed;
+	}
+
+	/** A unique save slot per test run so parallel/aborted runs never collide, plus cleanup. */
+	FString UniqueSlot(const TCHAR* Tag)
+	{
+		return FString::Printf(TEXT("FoundationTest_%s_%s"), Tag, *FGuid::NewGuid().ToString(EGuidFormats::Digits));
+	}
+
+	void DeleteSlot(const FString& Slot)
+	{
+		UGameplayStatics::DeleteGameInSlot(USolanaWalletManager::GetSlotNamePath(Slot), 0);
+	}
+
+	/**
+	 * The ORIGINAL v1 encryption, reimplemented byte-for-byte for fixture generation only:
+	 * AES-128-GCM, key = raw UTF-8 password zero-padded/truncated to 16 bytes, layout
+	 * tag[16] | iv[16] | ciphertext. Upstream's SET_IVLEN(16) ran before cipher selection and
+	 * silently failed, so the effective IV is the DEFAULT 12 bytes - i.e. the first 12 of the
+	 * 16 stored. This reproduces that: 16 IV bytes are stored, 12 are used.
+	 */
+	TArray<uint8> EncryptLegacyV1(const TArray<uint8>& Plain, const FString& Password)
+	{
+		uint8 Key[16] = { 0 };
+		const FTCHARToUTF8 Utf8(*Password);
+		FMemory::Memcpy(Key, Utf8.Get(), FMath::Min(Utf8.Length(), 16));
+
+		uint8 Iv[16];
+		for (int32 i = 0; i < 16; ++i) { Iv[i] = static_cast<uint8>(0x40 + i); }
+
+		TArray<uint8> Out;
+		Out.SetNumZeroed(32 + Plain.Num() + 16);
+		int Len = 0, Total = 0;
+		EVP_CIPHER_CTX* Ctx = EVP_CIPHER_CTX_new();
+		bool bOk = Ctx != nullptr;
+		bOk = bOk && EVP_EncryptInit_ex(Ctx, EVP_aes_128_gcm(), nullptr, nullptr, nullptr) == 1;
+		// Default 12-byte IV length on purpose - see the comment above.
+		bOk = bOk && EVP_EncryptInit_ex(Ctx, nullptr, nullptr, Key, Iv) == 1;
+		if (bOk && Plain.Num() > 0)
+		{
+			bOk = EVP_EncryptUpdate(Ctx, Out.GetData() + 32, &Len, Plain.GetData(), Plain.Num()) == 1;
+			Total = Len;
+		}
+		bOk = bOk && EVP_EncryptFinal_ex(Ctx, Out.GetData() + 32 + Total, &Len) == 1;
+		if (bOk) { Total += Len; }
+		bOk = bOk && EVP_CIPHER_CTX_ctrl(Ctx, EVP_CTRL_GCM_GET_TAG, 16, Out.GetData()) == 1;
+		if (Ctx) { EVP_CIPHER_CTX_free(Ctx); }
+		if (!bOk)
+		{
+			return {};
+		}
+		FMemory::Memcpy(Out.GetData() + 16, Iv, 16);
+		Out.SetNum(32 + Total);
+		return Out;
 	}
 }
 
@@ -314,9 +376,10 @@ bool FFoundationWalletLockFailClosedTest::RunTest(const FString& Parameters)
 	}
 	TestEqual(TEXT("fresh account can sign"), Account->AccountData.Sign(SamplePlaintext()).Num(), 64);
 
-	// No password, no save slot: the save inside LockWallet(true) MUST fail, and the failed
-	// save must not wipe the only in-memory copy of the keys (review P1a).
-	Wallet->LockWallet(true);
+	// No password, no save slot: the save inside LockWallet(true) MUST fail, the failure must
+	// reach the caller through the return value (review pass 2), and the failed save must not
+	// wipe the only in-memory copy of the keys (review P1a).
+	TestFalse(TEXT("LockWallet(true) RETURNS the refused lock"), Wallet->LockWallet(true));
 	TestFalse(TEXT("wallet refused to lock after a failed save"), Wallet->IsWalletLocked());
 	TestEqual(TEXT("keys survived the refused lock"),
 		Account->AccountData.Sign(SamplePlaintext()).Num(), 64);
@@ -325,7 +388,7 @@ bool FFoundationWalletLockFailClosedTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("SetPassword reports a failed save"), Wallet->SetPassword(TEXT("password123")));
 
 	// An explicit LockWallet(false) still discards unsaved state on purpose.
-	Wallet->LockWallet(false);
+	TestTrue(TEXT("LockWallet(false) returns success"), Wallet->LockWallet(false));
 	TestTrue(TEXT("LockWallet(false) locks unconditionally"), Wallet->IsWalletLocked());
 	return true;
 }
@@ -348,6 +411,204 @@ bool FFoundationWalletWipeEmptiesTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("no public keys after wipe"), Wallet->GetPublicKeys().Num(), 0);
 	TestFalse(TEXT("wiped wallet is unlocked and empty, ready for a fresh create/import"),
 		Wallet->IsWalletLocked());
+	return true;
+}
+
+// ---------------------------------------------------------------- persistence (end to end)
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FFoundationWalletSaveReloadSignTest,
+	"Foundation.Security.Persistence.V2SaveReloadUnlockSign",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FFoundationWalletSaveReloadSignTest::RunTest(const FString& Parameters)
+{
+	using namespace FoundationSecurityTestHelpers;
+	const FString Slot = UniqueSlot(TEXT("V2RoundTrip"));
+	const FString Password = TEXT("round-trip-password-1");
+
+	// Create: slot -> mnemonic -> account -> password (SetPassword persists as its contract).
+	USolanaWallet* Wallet = NewObject<USolanaWallet>();
+	TestTrue(TEXT("slot set"), Wallet->SetSaveSlotName(Slot));
+	FString Mnemonic;
+	TestTrue(TEXT("mnemonic generated"), Wallet->GenerateMnemonic(Mnemonic));
+	UWalletAccount* Account = Wallet->GenerateNewAccount();
+	if (!TestNotNull(TEXT("account generated"), Account)) { DeleteSlot(Slot); return false; }
+	const FString Address = Account->GetPublicKey();
+	TestTrue(TEXT("SetPassword persisted the wallet"), Wallet->SetPassword(Password));
+	TestTrue(TEXT("save exists on disk"), Wallet->DoesWalletSaveExist());
+
+	// The at-rest bytes are the v2 format (UWalletSaveData.Data starts with the FKW2 magic).
+	{
+		const UWalletSaveData* Raw = Cast<UWalletSaveData>(
+			UGameplayStatics::LoadGameFromSlot(USolanaWalletManager::GetSlotNamePath(Slot), 0));
+		if (TestNotNull(TEXT("raw save loads"), Raw))
+		{
+			TestTrue(TEXT("on-disk blob is v2 (FKW2)"), Raw->Data.Num() > 4
+				&& Raw->Data[0] == 'F' && Raw->Data[1] == 'K' && Raw->Data[2] == 'W' && Raw->Data[3] == '2');
+		}
+	}
+
+	// Reload into a COMPLETELY fresh wallet object, as a game restart would.
+	USolanaWallet* Reloaded = NewObject<USolanaWallet>();
+	TestTrue(TEXT("slot set on fresh wallet"), Reloaded->SetSaveSlotName(Slot));
+	TestTrue(TEXT("fresh wallet with an existing save starts locked"), Reloaded->IsWalletLocked());
+
+	FText FailReason;
+	TestFalse(TEXT("wrong password refused"), Reloaded->UnlockWallet(TEXT("not-the-password"), FailReason));
+	TestFalse(TEXT("wrong-password refusal carries a reason"), FailReason.IsEmpty());
+	TestTrue(TEXT("still locked after the refusal"), Reloaded->IsWalletLocked());
+
+	TestTrue(TEXT("correct password unlocks"), Reloaded->UnlockWallet(Password, FailReason));
+	TestEqual(TEXT("mnemonic survived the reload"), Reloaded->GetMnemonicString(), Mnemonic);
+	UWalletAccount* ReloadedAccount = Reloaded->GetAccountFromPublicKey(Address);
+	if (TestNotNull(TEXT("account survived the reload"), ReloadedAccount))
+	{
+		// The signing-key reconstruction path: raw key bytes are not serialized, they must be
+		// rebuilt from the base58 strings on unlock - and sign under the SAME address.
+		TestEqual(TEXT("reloaded account signs (64-byte signature)"),
+			ReloadedAccount->AccountData.Sign(SamplePlaintext()).Num(), 64);
+		TestEqual(TEXT("address unchanged"), ReloadedAccount->GetPublicKey(), Address);
+	}
+
+	DeleteSlot(Slot);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FFoundationWalletLegacyV1MigrationTest,
+	"Foundation.Security.Persistence.LegacyV1WalletUnlocksAndMigrates",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FFoundationWalletLegacyV1MigrationTest::RunTest(const FString& Parameters)
+{
+	using namespace FoundationSecurityTestHelpers;
+	const FString Slot = UniqueSlot(TEXT("LegacyV1"));
+	const FString Password = TEXT("legacy-wallet-pass");
+
+	// Build the save a PRE-PATCH build would have written: a serialized UWalletData encrypted
+	// with the original v1 algorithm, wrapped in UWalletSaveData and saved to the slot.
+	const FAccount Account = FAccount::FromSeed(SampleSeed());
+	if (!TestFalse(TEXT("fixture account is valid"), Account.PublicKey.IsEmpty())) { return false; }
+	{
+		UWalletData* Legacy = NewObject<UWalletData>();
+		Legacy->Accounts.Add(Account);
+		Legacy->bLoaded = true;
+
+		TArray<uint8> Serialized;
+		FMemoryWriter MemWriter(Serialized);
+		FObjectAndNameAsStringProxyArchive Ar(MemWriter, true);
+		Ar.ArIsSaveGame = true;
+		Legacy->Serialize(Ar);
+
+		UWalletSaveData* SaveData = NewObject<UWalletSaveData>();
+		SaveData->Data = EncryptLegacyV1(Serialized, Password);
+		if (!TestTrue(TEXT("legacy encryption produced a blob"), SaveData->Data.Num() > 32)) { return false; }
+		SaveData->PublicKeys.Add(Account.PublicKey);
+		TestTrue(TEXT("legacy save written"), UGameplayStatics::SaveGameToSlot(
+			SaveData, USolanaWalletManager::GetSlotNamePath(Slot), 0));
+	}
+
+	// A fresh wallet must open it: v1 decrypt path, deserialize, key reconstruction, signing.
+	USolanaWallet* Wallet = NewObject<USolanaWallet>();
+	TestTrue(TEXT("slot set"), Wallet->SetSaveSlotName(Slot));
+	TestTrue(TEXT("legacy save detected -> starts locked"), Wallet->IsWalletLocked());
+
+	FText FailReason;
+	TestFalse(TEXT("legacy save refuses the wrong password"),
+		Wallet->UnlockWallet(TEXT("wrong-pass"), FailReason));
+	TestTrue(TEXT("legacy save unlocks under its original password"),
+		Wallet->UnlockWallet(Password, FailReason));
+
+	UWalletAccount* Opened = Wallet->GetAccountFromPublicKey(Account.PublicKey);
+	if (TestNotNull(TEXT("legacy account present after unlock"), Opened))
+	{
+		TestEqual(TEXT("legacy account signs after reconstruction"),
+			Opened->AccountData.Sign(SamplePlaintext()).Num(), 64);
+	}
+
+	// Re-save migrates the file to v2 in place; the migrated file reopens under the same password.
+	TestTrue(TEXT("re-save succeeds"), Wallet->SaveWallet());
+	{
+		const UWalletSaveData* Raw = Cast<UWalletSaveData>(
+			UGameplayStatics::LoadGameFromSlot(USolanaWalletManager::GetSlotNamePath(Slot), 0));
+		if (TestNotNull(TEXT("migrated save loads"), Raw))
+		{
+			TestTrue(TEXT("re-saved blob is v2 (FKW2), no longer v1"), Raw->Data.Num() > 4
+				&& Raw->Data[0] == 'F' && Raw->Data[1] == 'K' && Raw->Data[2] == 'W' && Raw->Data[3] == '2');
+		}
+	}
+	USolanaWallet* Reopened = NewObject<USolanaWallet>();
+	TestTrue(TEXT("slot set on post-migration wallet"), Reopened->SetSaveSlotName(Slot));
+	TestTrue(TEXT("migrated wallet unlocks"), Reopened->UnlockWallet(Password, FailReason));
+	UWalletAccount* Migrated = Reopened->GetAccountFromPublicKey(Account.PublicKey);
+	if (TestNotNull(TEXT("account survived migration"), Migrated))
+	{
+		TestEqual(TEXT("migrated account still signs"),
+			Migrated->AccountData.Sign(SamplePlaintext()).Num(), 64);
+	}
+
+	DeleteSlot(Slot);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FFoundationWalletWipeLifecycleTest,
+	"Foundation.Security.Persistence.WipeThenImportPersistsAndSigns",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FFoundationWalletWipeLifecycleTest::RunTest(const FString& Parameters)
+{
+	using namespace FoundationSecurityTestHelpers;
+	const FString Slot = UniqueSlot(TEXT("WipeLifecycle"));
+	const FString Password = TEXT("post-wipe-password");
+
+	USolanaWallet* Wallet = NewObject<USolanaWallet>();
+	FString Mnemonic;
+	Wallet->GenerateMnemonic(Mnemonic);
+	UWalletAccount* Old = Wallet->GenerateNewAccount();
+	if (!TestNotNull(TEXT("pre-wipe account generated"), Old)) { return false; }
+	const FString OldAddress = Old->GetPublicKey();
+
+	Wallet->WipeWallet();
+
+	// The wipe must leave a COMPLETE empty wallet (review pass 2 P1): the state paths that
+	// dereference the wallet data may not crash, and a fresh import must persist in the slot.
+	TestTrue(TEXT("SetDerivationPath works after wipe (no null wallet data)"),
+		Wallet->SetDerivationPath(USolanaWallet::GetDerivationPaths()[0]));
+
+	TArray<uint8> Seed = SampleSeed();
+	Seed[0] = 0xEE; // a different key than anything derived above
+	TArray<uint8> Pub, Priv;
+	Pub.SetNum(32);
+	Priv.SetNum(64);
+	FCryptoUtils::GenerateKeyPair(Seed, Pub, Priv);
+	UWalletAccount* Imported = Wallet->ImportAccountFromPrivateKey(
+		FBase58::EncodeBase58(Priv.GetData(), Priv.Num()));
+	if (!TestNotNull(TEXT("post-wipe import succeeds"), Imported)) { return false; }
+	const FString NewAddress = Imported->GetPublicKey();
+	TestNotEqual(TEXT("imported address differs from the wiped one"), NewAddress, OldAddress);
+
+	TestTrue(TEXT("slot set after wipe"), Wallet->SetSaveSlotName(Slot));
+	TestTrue(TEXT("post-wipe wallet persists (SetPassword saves)"), Wallet->SetPassword(Password));
+	TestTrue(TEXT("LockWallet(true) succeeds once the save can land"), Wallet->LockWallet(true));
+	TestTrue(TEXT("wallet reports locked"), Wallet->IsWalletLocked());
+
+	// Reload from disk and prove it signs under the NEW address, with no ghost of the old one.
+	USolanaWallet* Reloaded = NewObject<USolanaWallet>();
+	TestTrue(TEXT("slot set on fresh wallet"), Reloaded->SetSaveSlotName(Slot));
+	FText FailReason;
+	TestTrue(TEXT("reloaded wallet unlocks"), Reloaded->UnlockWallet(Password, FailReason));
+	TestEqual(TEXT("exactly one account"), Reloaded->GetAccounts().Num(), 1);
+	TestNull(TEXT("old address is gone"), Reloaded->GetAccountFromPublicKey(OldAddress));
+	UWalletAccount* Final = Reloaded->GetAccountFromPublicKey(NewAddress);
+	if (TestNotNull(TEXT("imported account survived save/reload"), Final))
+	{
+		TestEqual(TEXT("signs under the imported address"),
+			Final->AccountData.Sign(SamplePlaintext()).Num(), 64);
+	}
+
+	DeleteSlot(Slot);
 	return true;
 }
 

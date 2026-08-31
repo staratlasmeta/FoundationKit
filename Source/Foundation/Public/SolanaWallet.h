@@ -165,8 +165,13 @@ public:
 	bool UnlockWallet(FString Password, FText& FailReason);
 
 	// Lock the wallet, deleting mnemonic and private keys from memory.
+	// Returns whether the wallet is locked when the call returns. With bSaveWallet the lock is
+	// fail-closed: if the save does not land (no password, no slot, RNG/KDF/cipher/disk failure)
+	// this returns false and the wallet stays UNLOCKED with all key material intact - callers must
+	// not transition as though a lock happened. LockWallet(false) always locks, deliberately
+	// discarding unsaved state. Calling on an already-locked wallet returns true.
 	UFUNCTION(BlueprintCallable, Category="Wallet")
-	void LockWallet(bool bSaveWallet);
+	bool LockWallet(bool bSaveWallet);
 
 	// Called the wallet get locked.
 	DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnWalletLocked, USolanaWallet*, Wallet);
