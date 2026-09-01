@@ -275,19 +275,38 @@ public:
 	static void ClipboardCopy(FString String);
 
 	/**
-	 * TEST SEAMS for storage failures (null in normal operation; automation tests bind and MUST
-	 * restore them). The disk-failure paths — a wipe whose delete fails, a slot move whose write
-	 * fails — cannot be provoked through UGameplayStatics on a healthy filesystem, and a wallet
-	 * must not ship failure handling that has never executed.
+	 * A slot-existence probe that keeps "not found" distinct from "storage error". The boolean
+	 * DoesSaveGameExist collapses the two, and every destructive decision here must fail closed
+	 * on the error case rather than treat it as absence (PR #5 review pass 4).
+	 */
+	enum class ESlotProbeResult : uint8
+	{
+		Exists, // a save occupies the slot (including a corrupt one - it still occupies it)
+		Absent, // the storage layer positively reports no save
+		Error   // the storage layer could not answer - nothing destructive may proceed
+	};
+
+#if WITH_DEV_AUTOMATION_TESTS
+	/**
+	 * TEST-ONLY storage-failure seams, compiled out of Shipping builds entirely (review pass 4:
+	 * a process-global mutable hook on the production surface would let any runtime caller make
+	 * a save/wipe lie). Null in normal operation; tests bind and MUST restore via ON_SCOPE_EXIT.
 	 */
 	static TFunction<bool(const FString& SlotNamePath)> StorageDeleteOverride;
 	static TFunction<bool(USaveGame* SaveData, const FString& SlotNamePath)> StorageWriteOverride;
+	static TFunction<ESlotProbeResult(const FString& SlotNamePath)> StorageExistsOverride;
+#endif
 
 private:
 
-	/** UGameplayStatics::DeleteGameInSlot / SaveGameToSlot behind the test seams above. */
+	/** UGameplayStatics::DeleteGameInSlot / SaveGameToSlot / the existence probe, behind the
+	 *  test seams above (in non-shipping builds) and ISaveGameSystem otherwise. */
 	static bool DeleteSaveInSlot(const FString& SlotNamePath);
 	static bool WriteSaveToSlot(USaveGame* SaveData, const FString& SlotNamePath);
+	static ESlotProbeResult ProbeSlot(const FString& SlotNamePath);
+
+	/** Rekey the owning manager's registry after a successful slot change (review pass 4). */
+	void NotifyManagerOfSlotChange(const FString& OldSlotName);
 
 	bool bLocked = false;
 

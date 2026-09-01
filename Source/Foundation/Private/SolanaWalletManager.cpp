@@ -204,6 +204,23 @@ void USolanaWalletManager::UnregisterWallet(USolanaWallet* Wallet)
 	Wallets.Remove(Wallet->GetSaveSlotName());
 }
 
+void USolanaWalletManager::NotifyWalletSlotChanged(const FString& OldSlotName, USolanaWallet* Wallet)
+{
+	if (!IsValid(Wallet)) { return; }
+
+	// Only a wallet actually registered under the old name gets rekeyed; an unregistered wallet
+	// changing its slot stays unregistered (RegisterWallet remains the explicit opt-in).
+	const bool bWasRegistered = !OldSlotName.IsEmpty() && Wallets.FindRef(OldSlotName) == Wallet;
+	if (!bWasRegistered) { return; }
+
+	Wallets.Remove(OldSlotName);
+	const FString& NewSlotName = Wallet->GetSaveSlotName();
+	if (!NewSlotName.IsEmpty())
+	{
+		Wallets.Add(NewSlotName, Wallet);
+	}
+}
+
 const TMap<FString, USolanaWallet*>& USolanaWalletManager::GetAllRegisteredWallets() const
 {
 	return Wallets;

@@ -56,6 +56,15 @@ public:
 	UFUNCTION(BlueprintCallable)
 	void UnregisterWallet(USolanaWallet* Wallet);
 
+	/**
+	 * Rekey the registry after a wallet's slot name changed (called by SetSaveSlotName on
+	 * success). Without this a moved wallet stayed registered under its OLD slot: GetWallet(old)
+	 * answered with a wallet whose slot differs, GetOrCreateWallet(new) minted a duplicate
+	 * object for the same file, and UnregisterWallet could never remove the stale entry
+	 * (PR #5 review pass 4). No-op for wallets that were never registered.
+	 */
+	void NotifyWalletSlotChanged(const FString& OldSlotName, USolanaWallet* Wallet);
+
 	UFUNCTION(BlueprintCallable)
 	const TMap<FString, USolanaWallet*>& GetAllRegisteredWallets() const;
 

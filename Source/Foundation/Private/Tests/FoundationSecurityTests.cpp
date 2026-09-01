@@ -19,6 +19,9 @@
 #include "SolanaWallet.h"
 #include "SolanaWalletManager.h"
 #include "WalletAccount.h"
+#include "WalletTestProbe.h"
+
+#include "Engine/GameInstance.h"
 
 #define UI UI_ST
 THIRD_PARTY_INCLUDES_START
@@ -797,6 +800,141 @@ bool FFoundationWalletWipeFailureTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("no accounts after the wipe"), Wallet->GetAccounts().Num(), 0);
 	TestTrue(TEXT("mnemonic gone"), Wallet->GetMnemonicString().IsEmpty());
 	TestFalse(TEXT("wallet unlocked and empty"), Wallet->IsWalletLocked());
+	return true;
+}
+
+// ---- state machine (review pass 4) ---------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FFoundationWalletProbeErrorTest,
+	"Foundation.Security.Persistence.ExistenceProbeErrorFailsClosed",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FFoundationWalletProbeErrorTest::RunTest(const FString& Parameters)
+{
+	using namespace FoundationSecurityTestHelpers;
+	const FString Slot = UniqueSlot(TEXT("ProbeErr"));
+	const FString SlotB = UniqueSlot(TEXT("ProbeErrB"));
+	ON_SCOPE_EXIT
+	{
+		USolanaWallet::StorageExistsOverride = nullptr;
+		DeleteSlot(Slot); DeleteSlot(SlotB);
+	};
+
+	FString Address;
+	USolanaWallet* Wallet = MakePersistedWallet(Slot, TEXT("probe-err-pass"), Address);
+	if (!TestNotNull(TEXT("persisted wallet created"), Wallet)) { return false; }
+	UWalletTestProbe* Probe = NewObject<UWalletTestProbe>();
+	Probe->BindTo(Wallet);
+
+	// The storage layer cannot answer the existence question: a boolean probe read this as
+	// "absent", skipped the delete, scrubbed memory, broadcast OnWalletWiped and returned true.
+	USolanaWallet::StorageExistsOverride = [](const FString&) { return USolanaWallet::ESlotProbeResult::Error; };
+	TestFalse(TEXT("wipe fails closed on a probe error"), Wallet->WipeWallet());
+	TestEqual(TEXT("NO wipe broadcast on the refusal"), Probe->WipeCount, 0);
+	TestFalse(TEXT("mnemonic untouched"), Wallet->GetMnemonicString().IsEmpty());
+	TestEqual(TEXT("account untouched"), Wallet->GetAccounts().Num(), 1);
+	UWalletAccount* Account = Wallet->GetAccountFromPublicKey(Address);
+	if (TestNotNull(TEXT("account still registered"), Account))
+	{
+		TestEqual(TEXT("keys still sign"), Account->AccountData.Sign(SamplePlaintext()).Num(), 64);
+	}
+
+	// A slot change must also refuse on an unanswerable probe rather than misclassify the
+	// persisted source as fresh and walk away from its durable file.
+	TestFalse(TEXT("slot change fails closed on a probe error"), Wallet->SetSaveSlotName(SlotB));
+	TestEqual(TEXT("slot name unchanged"), Wallet->GetSaveSlotName(), Slot);
+
+	// Storage recovers: everything proceeds and only now does the broadcast fire.
+	USolanaWallet::StorageExistsOverride = nullptr;
+	TestTrue(TEXT("file was never touched"), SlotExists(Slot));
+	TestTrue(TEXT("recovered wipe succeeds"), Wallet->WipeWallet());
+	TestEqual(TEXT("exactly one wipe broadcast"), Probe->WipeCount, 1);
+	TestFalse(TEXT("file gone after the real wipe"), SlotExists(Slot));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FFoundationWalletAdoptionRefusalTest,
+	"Foundation.Security.Persistence.AdoptionRefusedOverLiveKeys",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FFoundationWalletAdoptionRefusalTest::RunTest(const FString& Parameters)
+{
+	using namespace FoundationSecurityTestHelpers;
+	const FString Slot = UniqueSlot(TEXT("AdoptTarget"));
+	ON_SCOPE_EXIT { DeleteSlot(Slot); };
+
+	FString TargetAddress;
+	USolanaWallet* Persisted = MakePersistedWallet(Slot, TEXT("adopt-target-pass"), TargetAddress);
+	if (!TestNotNull(TEXT("target wallet persisted"), Persisted)) { return false; }
+
+	// A LIVE unsaved wallet must not be able to point itself at that file: the old code set
+	// bLocked over the resident mnemonic/keys, mixed both wallets' accounts, and a later wipe's
+	// already-locked early-out left the mnemonic in memory while claiming the wallet was gone.
+	USolanaWallet* Live = NewObject<USolanaWallet>();
+	FString Mnemonic;
+	Live->GenerateMnemonic(Mnemonic);
+	UWalletAccount* LiveAccount = Live->GenerateNewAccount();
+	if (!TestNotNull(TEXT("live account created"), LiveAccount)) { return false; }
+
+	TestFalse(TEXT("adoption over live keys refused"), Live->SetSaveSlotName(Slot));
+	TestFalse(TEXT("wallet not locked by the refusal"), Live->IsWalletLocked());
+	TestEqual(TEXT("slot name unchanged"), Live->GetSaveSlotName(), FString());
+	TestEqual(TEXT("mnemonic still present and honest"), Live->GetMnemonicString(), Mnemonic);
+	TestEqual(TEXT("exactly the live account, no target stubs"), Live->GetAccounts().Num(), 1);
+	TestEqual(TEXT("live keys still sign"), LiveAccount->AccountData.Sign(SamplePlaintext()).Num(), 64);
+
+	// The legitimate path is untouched: an EMPTY wallet object adopts the slot, locked, with
+	// display stubs — and a wipe of that LOCKED wallet scrubs and deletes for real.
+	USolanaWallet* Fresh = NewObject<USolanaWallet>();
+	TestTrue(TEXT("empty wallet adopts the slot"), Fresh->SetSaveSlotName(Slot));
+	TestTrue(TEXT("adopted wallet is locked"), Fresh->IsWalletLocked());
+	TestEqual(TEXT("one display stub"), Fresh->GetAccountsCount(), 1);
+	TestTrue(TEXT("wipe of the locked wallet succeeds"), Fresh->WipeWallet());
+	TestFalse(TEXT("file gone"), SlotExists(Slot));
+	TestEqual(TEXT("stubs gone"), Fresh->GetAccounts().Num(), 0);
+	TestTrue(TEXT("no mnemonic resident"), Fresh->GetMnemonicString().IsEmpty());
+	TestFalse(TEXT("unlocked and empty after the wipe"), Fresh->IsWalletLocked());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FFoundationWalletManagerRekeyTest,
+	"Foundation.Security.Persistence.ManagerRekeysOnSlotMove",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FFoundationWalletManagerRekeyTest::RunTest(const FString& Parameters)
+{
+	using namespace FoundationSecurityTestHelpers;
+	const FString SlotA = UniqueSlot(TEXT("MgrA"));
+	const FString SlotB = UniqueSlot(TEXT("MgrB"));
+	ON_SCOPE_EXIT { DeleteSlot(SlotA); DeleteSlot(SlotB); };
+
+	// The manager's ClassWithin is GameInstance; no world is needed for the registry itself.
+	UGameInstance* GI = NewObject<UGameInstance>(GEngine);
+	USolanaWalletManager* Manager = NewObject<USolanaWalletManager>(GI);
+
+	USolanaWallet* Wallet = Manager->GetOrCreateWallet(SlotA);
+	if (!TestNotNull(TEXT("manager created the wallet"), Wallet)) { return false; }
+	FString Mnemonic;
+	Wallet->GenerateMnemonic(Mnemonic);
+	Wallet->GenerateNewAccount();
+	TestTrue(TEXT("persisted"), Wallet->SetPassword(TEXT("manager-move-pass")));
+
+	TestTrue(TEXT("move A->B succeeds"), Wallet->SetSaveSlotName(SlotB));
+
+	// The registry must follow the move: no stale A entry, B resolves to the SAME object, and
+	// GetOrCreateWallet(B) must not mint a duplicate wallet for the same file.
+	const TMap<FString, USolanaWallet*>& Registered = Manager->GetAllRegisteredWallets();
+	TestFalse(TEXT("old key gone from the registry"), Registered.Contains(SlotA));
+	TestEqual(TEXT("new key maps to the same object"), Registered.FindRef(SlotB), Wallet);
+	TestEqual(TEXT("GetOrCreateWallet(new) returns the SAME object"),
+		Manager->GetOrCreateWallet(SlotB), Wallet);
+	TestEqual(TEXT("no duplicate registration"), Manager->GetRegisteredWalletCount(), 1);
+
+	Manager->UnregisterWallet(Wallet);
+	TestEqual(TEXT("unregister removes the moved wallet"), Manager->GetRegisteredWalletCount(), 0);
 	return true;
 }
 
