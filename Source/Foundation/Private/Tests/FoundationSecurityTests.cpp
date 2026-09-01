@@ -8,6 +8,7 @@
 // import validation, zero-key signing refusal, and the fail-closed lock/save paths.
 
 #include "Misc/AutomationTest.h"
+#include "Misc/ScopeExit.h"
 
 #include "Crypto/CryptoUtils.h"
 #include "Crypto/Base58.h"
@@ -609,6 +610,193 @@ bool FFoundationWalletWipeLifecycleTest::RunTest(const FString& Parameters)
 	}
 
 	DeleteSlot(Slot);
+	return true;
+}
+
+// ---- storage boundary (review pass 3) ------------------------------------------------------
+
+namespace
+{
+	/** Create a persisted wallet in Slot: mnemonic, one account, password set (== saved). */
+	USolanaWallet* MakePersistedWallet(const FString& Slot, const FString& Password, FString& OutAddress)
+	{
+		USolanaWallet* Wallet = NewObject<USolanaWallet>();
+		if (!Wallet->SetSaveSlotName(Slot)) { return nullptr; }
+		FString Mnemonic;
+		Wallet->GenerateMnemonic(Mnemonic);
+		UWalletAccount* Account = Wallet->GenerateNewAccount();
+		if (!Account) { return nullptr; }
+		OutAddress = Account->GetPublicKey();
+		if (!Wallet->SetPassword(Password)) { return nullptr; }
+		return Wallet;
+	}
+
+	bool SlotExists(const FString& Slot)
+	{
+		return UGameplayStatics::DoesSaveGameExist(USolanaWalletManager::GetSlotNamePath(Slot), 0);
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FFoundationWalletSlotMoveTest,
+	"Foundation.Security.Persistence.SlotMoveIsTransactional",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FFoundationWalletSlotMoveTest::RunTest(const FString& Parameters)
+{
+	using namespace FoundationSecurityTestHelpers;
+	const FString SlotA = UniqueSlot(TEXT("MoveA"));
+	const FString SlotB = UniqueSlot(TEXT("MoveB"));
+	const FString SlotC = UniqueSlot(TEXT("MoveC"));
+	const FString SlotD = UniqueSlot(TEXT("MoveD"));
+	const FString Password = TEXT("slot-move-password");
+	ON_SCOPE_EXIT
+	{
+		USolanaWallet::StorageWriteOverride = nullptr;
+		DeleteSlot(SlotA); DeleteSlot(SlotB); DeleteSlot(SlotC); DeleteSlot(SlotD);
+	};
+
+	FString Address;
+	USolanaWallet* Wallet = MakePersistedWallet(SlotA, Password, Address);
+	if (!TestNotNull(TEXT("persisted wallet created"), Wallet)) { return false; }
+
+	// Happy move: the new file must exist BEFORE the old one goes, and the move reports truth.
+	TestTrue(TEXT("move A->B succeeds"), Wallet->SetSaveSlotName(SlotB));
+	TestTrue(TEXT("new slot exists after the move"), SlotExists(SlotB));
+	TestFalse(TEXT("old slot deleted after the move"), SlotExists(SlotA));
+	{
+		USolanaWallet* Reloaded = NewObject<USolanaWallet>();
+		FText FailReason;
+		TestTrue(TEXT("slot set on fresh wallet"), Reloaded->SetSaveSlotName(SlotB));
+		TestTrue(TEXT("moved wallet unlocks"), Reloaded->UnlockWallet(Password, FailReason));
+		UWalletAccount* Account = Reloaded->GetAccountFromPublicKey(Address);
+		if (TestNotNull(TEXT("account survived the move"), Account))
+		{
+			TestEqual(TEXT("moved wallet signs"), Account->AccountData.Sign(SamplePlaintext()).Num(), 64);
+		}
+	}
+
+	// Collision: a DIFFERENT wallet already lives at C — the move must refuse, changing nothing.
+	FString OtherAddress;
+	USolanaWallet* Other = MakePersistedWallet(SlotC, TEXT("other-wallet-pass"), OtherAddress);
+	if (!TestNotNull(TEXT("collision wallet created"), Other)) { return false; }
+	TestFalse(TEXT("move B->C (occupied) refused"), Wallet->SetSaveSlotName(SlotC));
+	TestEqual(TEXT("slot name unchanged after refusal"), Wallet->GetSaveSlotName(), SlotB);
+	TestTrue(TEXT("our file untouched"), SlotExists(SlotB));
+	TestTrue(TEXT("their file untouched"), SlotExists(SlotC));
+	TestFalse(TEXT("wallet not locked by the refusal"), Wallet->IsWalletLocked());
+
+	// Failed write: the re-save under the new name fails — full rollback, old file intact.
+	USolanaWallet::StorageWriteOverride = [](USaveGame*, const FString&) { return false; };
+	TestFalse(TEXT("move with failing write refused"), Wallet->SetSaveSlotName(SlotD));
+	USolanaWallet::StorageWriteOverride = nullptr;
+	TestEqual(TEXT("slot name rolled back"), Wallet->GetSaveSlotName(), SlotB);
+	TestTrue(TEXT("old file survived the failed move"), SlotExists(SlotB));
+	TestFalse(TEXT("no partial file at the target"), SlotExists(SlotD));
+	UWalletAccount* Live = Wallet->GetAccountFromPublicKey(Address);
+	if (TestNotNull(TEXT("account still present"), Live))
+	{
+		TestEqual(TEXT("keys survived the failed move"), Live->AccountData.Sign(SamplePlaintext()).Num(), 64);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FFoundationWalletOuterMetadataTest,
+	"Foundation.Security.Persistence.InjectedOuterKeyDiscardedOnUnlock",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FFoundationWalletOuterMetadataTest::RunTest(const FString& Parameters)
+{
+	using namespace FoundationSecurityTestHelpers;
+	const FString Slot = UniqueSlot(TEXT("OuterInject"));
+	const FString Password = TEXT("outer-inject-pass");
+	ON_SCOPE_EXIT { DeleteSlot(Slot); };
+
+	FString Address;
+	USolanaWallet* Wallet = MakePersistedWallet(Slot, Password, Address);
+	if (!TestNotNull(TEXT("persisted wallet created"), Wallet)) { return false; }
+
+	// The attack: append an address to the UNAUTHENTICATED outer PublicKeys list. The AES-GCM
+	// ciphertext (Data) is untouched, so the file still decrypts under the real password.
+	TArray<uint8> AttackerSeed = SampleSeed();
+	AttackerSeed[0] = 0xA7;
+	const FString AttackerAddress = FAccount::FromSeed(AttackerSeed).PublicKey;
+	{
+		UWalletSaveData* Raw = Cast<UWalletSaveData>(
+			UGameplayStatics::LoadGameFromSlot(USolanaWalletManager::GetSlotNamePath(Slot), 0));
+		if (!TestNotNull(TEXT("raw save loads"), Raw)) { return false; }
+		Raw->PublicKeys.Add(AttackerAddress);
+		TestTrue(TEXT("tampered save written"), UGameplayStatics::SaveGameToSlot(
+			Raw, USolanaWalletManager::GetSlotNamePath(Slot), 0));
+	}
+
+	USolanaWallet* Victim = NewObject<USolanaWallet>();
+	TestTrue(TEXT("slot set"), Victim->SetSaveSlotName(Slot));
+	TestTrue(TEXT("tampered save detected as a wallet -> locked"), Victim->IsWalletLocked());
+	// While LOCKED the outer list is display metadata; the injected address may appear here.
+	// What matters is what survives authentication:
+	FText FailReason;
+	TestTrue(TEXT("correct password unlocks"), Victim->UnlockWallet(Password, FailReason));
+	TestEqual(TEXT("only the AUTHENTICATED account survives unlock"), Victim->GetAccounts().Num(), 1);
+	TestNull(TEXT("injected address is gone"), Victim->GetAccountFromPublicKey(AttackerAddress));
+	TestNotNull(TEXT("genuine account remains"), Victim->GetAccountFromPublicKey(Address));
+
+	// Re-save must NOT launder the injected address into authenticated ciphertext.
+	TestTrue(TEXT("re-save succeeds"), Victim->SaveWallet());
+	USolanaWallet* Reloaded = NewObject<USolanaWallet>();
+	TestTrue(TEXT("slot set on fresh wallet"), Reloaded->SetSaveSlotName(Slot));
+	TestEqual(TEXT("outer metadata rewritten clean"), Reloaded->GetAccountsCount(), 1);
+	TestTrue(TEXT("reloaded wallet unlocks"), Reloaded->UnlockWallet(Password, FailReason));
+	TestEqual(TEXT("one account after the round trip"), Reloaded->GetAccounts().Num(), 1);
+	TestNull(TEXT("injected address stayed gone"), Reloaded->GetAccountFromPublicKey(AttackerAddress));
+	UWalletAccount* Account = Reloaded->GetAccountFromPublicKey(Address);
+	if (TestNotNull(TEXT("genuine account survived"), Account))
+	{
+		TestEqual(TEXT("and still signs"), Account->AccountData.Sign(SamplePlaintext()).Num(), 64);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FFoundationWalletWipeFailureTest,
+	"Foundation.Security.Persistence.WipeFailsClosedOnDiskError",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FFoundationWalletWipeFailureTest::RunTest(const FString& Parameters)
+{
+	using namespace FoundationSecurityTestHelpers;
+	const FString Slot = UniqueSlot(TEXT("WipeFail"));
+	ON_SCOPE_EXIT
+	{
+		USolanaWallet::StorageDeleteOverride = nullptr;
+		DeleteSlot(Slot);
+	};
+
+	FString Address;
+	USolanaWallet* Wallet = MakePersistedWallet(Slot, TEXT("wipe-fail-pass"), Address);
+	if (!TestNotNull(TEXT("persisted wallet created"), Wallet)) { return false; }
+
+	// The disk refuses the delete: the wipe must say so and leave EVERYTHING intact/retryable.
+	USolanaWallet::StorageDeleteOverride = [](const FString&) { return false; };
+	TestFalse(TEXT("WipeWallet reports the failed disk wipe"), Wallet->WipeWallet());
+	TestTrue(TEXT("file still on disk"), SlotExists(Slot));
+	TestEqual(TEXT("account survived the failed wipe"), Wallet->GetAccounts().Num(), 1);
+	TestFalse(TEXT("mnemonic survived the failed wipe"), Wallet->GetMnemonicString().IsEmpty());
+	UWalletAccount* Account = Wallet->GetAccountFromPublicKey(Address);
+	if (TestNotNull(TEXT("account still registered"), Account))
+	{
+		TestEqual(TEXT("keys still sign - the wipe is retryable"),
+			Account->AccountData.Sign(SamplePlaintext()).Num(), 64);
+	}
+
+	// Disk recovers: the retry completes and only NOW is anything destroyed.
+	USolanaWallet::StorageDeleteOverride = nullptr;
+	TestTrue(TEXT("retried wipe succeeds"), Wallet->WipeWallet());
+	TestFalse(TEXT("file gone"), SlotExists(Slot));
+	TestEqual(TEXT("no accounts after the wipe"), Wallet->GetAccounts().Num(), 0);
+	TestTrue(TEXT("mnemonic gone"), Wallet->GetMnemonicString().IsEmpty());
+	TestFalse(TEXT("wallet unlocked and empty"), Wallet->IsWalletLocked());
 	return true;
 }
 

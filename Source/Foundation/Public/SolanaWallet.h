@@ -184,8 +184,12 @@ public:
 	FOnWalletUnlocked OnWalletUnlocked;
 
 	// Wipe the wallet from both memory and disk.
+	// Returns whether the wipe actually happened. The durable file is deleted FIRST: if the disk
+	// delete fails (permissions, I/O), this returns false with the wallet fully intact and
+	// retryable — the old behavior destroyed the in-memory state, ignored the delete result and
+	// broadcast OnWalletWiped, telling every caller a still-recoverable file was gone.
 	UFUNCTION(BlueprintCallable, Category="Wallet")
-	void WipeWallet();
+	bool WipeWallet();
 
 	// Called when the wallet get wiped;
 	DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnWalletWiped, USolanaWallet*, Wallet);
@@ -270,7 +274,20 @@ public:
 	UFUNCTION(BlueprintCallable)
 	static void ClipboardCopy(FString String);
 
+	/**
+	 * TEST SEAMS for storage failures (null in normal operation; automation tests bind and MUST
+	 * restore them). The disk-failure paths — a wipe whose delete fails, a slot move whose write
+	 * fails — cannot be provoked through UGameplayStatics on a healthy filesystem, and a wallet
+	 * must not ship failure handling that has never executed.
+	 */
+	static TFunction<bool(const FString& SlotNamePath)> StorageDeleteOverride;
+	static TFunction<bool(USaveGame* SaveData, const FString& SlotNamePath)> StorageWriteOverride;
+
 private:
+
+	/** UGameplayStatics::DeleteGameInSlot / SaveGameToSlot behind the test seams above. */
+	static bool DeleteSaveInSlot(const FString& SlotNamePath);
+	static bool WriteSaveToSlot(USaveGame* SaveData, const FString& SlotNamePath);
 
 	bool bLocked = false;
 

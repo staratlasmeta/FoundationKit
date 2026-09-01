@@ -53,6 +53,27 @@ bool FDerivationPath::operator==(const FDerivationPath& Other) const
 FText USolanaWallet::WalletLockedText = NSLOCTEXT("Foundation", "SolanaWallet_WalletLocked", "Wallet is locked.");
 FText USolanaWallet::InvalidMnemonic = NSLOCTEXT("Foundation", "SolanaWallet_InvalidMnemonic", "Invalid Mnemonic.");
 
+TFunction<bool(const FString&)> USolanaWallet::StorageDeleteOverride;
+TFunction<bool(USaveGame*, const FString&)> USolanaWallet::StorageWriteOverride;
+
+bool USolanaWallet::DeleteSaveInSlot(const FString& SlotNamePath)
+{
+	if (StorageDeleteOverride)
+	{
+		return StorageDeleteOverride(SlotNamePath);
+	}
+	return UGameplayStatics::DeleteGameInSlot(SlotNamePath, 0);
+}
+
+bool USolanaWallet::WriteSaveToSlot(USaveGame* SaveData, const FString& SlotNamePath)
+{
+	if (StorageWriteOverride)
+	{
+		return StorageWriteOverride(SaveData, SlotNamePath);
+	}
+	return UGameplayStatics::SaveGameToSlot(SaveData, SlotNamePath, 0);
+}
+
 USolanaWallet::USolanaWallet()
 {
 	if (!HasAnyFlags(RF_ClassDefaultObject))
@@ -66,23 +87,51 @@ bool USolanaWallet::SetSaveSlotName(FString NewSaveSlotName)
 	if (IsWalletLocked()) { return false; }
 	if (SaveSlotName == NewSaveSlotName) { return false; }
 
-	bool bDeleted = false;
-	if (!SaveSlotName.IsEmpty())
+	const bool bHadDurableWallet = !SaveSlotName.IsEmpty()
+		&& UGameplayStatics::DoesSaveGameExist(USolanaWalletManager::GetSlotNamePath(SaveSlotName), 0);
+
+	if (bHadDurableWallet)
 	{
-		bDeleted = UGameplayStatics::DeleteGameInSlot(USolanaWalletManager::GetSlotNamePath(SaveSlotName), 0);
+		// MOVING a persisted wallet. This must be transactional (PR #5 review pass 3 P1): the
+		// old order deleted the old file first and ignored the re-save's result, so any
+		// RNG/KDF/cipher/disk failure — or simply a name collision, which locks the wallet and
+		// makes the save refuse — lost the only durable copy while returning success.
+		if (UGameplayStatics::DoesSaveGameExist(USolanaWalletManager::GetSlotNamePath(NewSaveSlotName), 0))
+		{
+			// A different wallet already lives there. Refuse; overwriting would destroy it and
+			// "adopting" it would strand this wallet's file under the old name.
+			return false;
+		}
+
+		const FString OldSlotName = SaveSlotName;
+		SaveSlotName = NewSaveSlotName;
+		if (!SaveWallet())
+		{
+			// Nothing has been written or deleted: roll the name back and report failure.
+			SaveSlotName = OldSlotName;
+			return false;
+		}
+		// The new file exists and decrypts under the current password before the old one goes.
+		// A failed delete leaves a stale (still encrypted) copy behind, which is recoverable —
+		// the opposite failure mode of the old code — so it does not fail the move.
+		if (!DeleteSaveInSlot(USolanaWalletManager::GetSlotNamePath(OldSlotName)))
+		{
+			UE_LOG(LogTemp, Warning,
+				TEXT("SetSaveSlotName: moved wallet to '%s' but could not delete the old save '%s'."),
+				*NewSaveSlotName, *OldSlotName);
+		}
+		return true;
 	}
 
+	// No durable wallet under the old name: simply adopt the new slot. If a save already exists
+	// there it is an existing wallet — lock, and surface its public keys for display until the
+	// password unlocks it (display metadata ONLY; see UnlockWallet's authenticated rebuild).
 	SaveSlotName = NewSaveSlotName;
 
 	const bool bDoesWalletSaveExits = DoesWalletSaveExist();
 	bLocked = bDoesWalletSaveExits;
 
-	if (bDeleted)
-	{
-		SaveWallet();
-	}
-
-	if (bDoesWalletSaveExits && !bDeleted)
+	if (bDoesWalletSaveExits)
 	{
 		const UWalletSaveData* SaveData = Cast<UWalletSaveData>(UGameplayStatics::LoadGameFromSlot(USolanaWalletManager::GetSlotNamePath(SaveSlotName), 0));
 		if (!IsValid(SaveData)) { return false; } // corrupt / foreign .sav on disk is not a programming error
@@ -218,7 +267,7 @@ bool USolanaWallet::SaveWallet()
 		return false;
 	}
 	SaveData->PublicKeys = PublicKeys;
-	return UGameplayStatics::SaveGameToSlot(SaveData, USolanaWalletManager::GetSlotNamePath(SaveSlotName), 0);
+	return WriteSaveToSlot(SaveData, USolanaWalletManager::GetSlotNamePath(SaveSlotName));
 }
 
 bool USolanaWallet::UnlockWallet(FString Password, FText& FailReason)
@@ -272,6 +321,16 @@ bool USolanaWallet::UnlockWallet(FString Password, FText& FailReason)
 	CurrentPassword = Password;
 	CurrentSaveData = WalletSaveData;
 
+	// Rebuild the account map EXCLUSIVELY from the authenticated (AES-GCM-verified) wallet
+	// data. The outer UWalletSaveData::PublicKeys list sits outside the ciphertext, so it is
+	// attacker-writable in this plugin's file-tampering threat model; the stubs SetSaveSlotName
+	// creates from it are locked-DISPLAY metadata only. Before this rebuild, an injected outer
+	// address survived unlock inside `Accounts` and the next SaveWallet() laundered it into the
+	// authenticated ciphertext for good (PR #5 review pass 3 P1). Pre-unlock stub objects for
+	// GENUINE accounts are reused so UI references stay valid; everything else is dropped.
+	TMap<FString, UWalletAccount*> PreUnlockStubs = MoveTemp(Accounts);
+	Accounts.Empty();
+
 	PublicKeys.Empty();
 	for (int32 i = 0; i < CurrentSaveData->Accounts.Num(); ++i)
 	{
@@ -295,16 +354,20 @@ bool USolanaWallet::UnlockWallet(FString Password, FText& FailReason)
 			AccountData = Rebuilt;
 		}
 		const FString& PublicKey = AccountData.PublicKey;
+		if (PublicKey.IsEmpty())
+		{
+			continue; // an authenticated entry with no address is unusable; never register it
+		}
 		UWalletAccount* Account;
-		if (UWalletAccount* const* AccountPtr = Accounts.Find(PublicKey))
+		if (UWalletAccount* const* AccountPtr = PreUnlockStubs.Find(PublicKey))
 		{
 			Account = *AccountPtr;
 		}
 		else
 		{
 			Account = NewObject<UWalletAccount>(this);
-			Accounts.Add(PublicKey, Account);
 		}
+		Accounts.Add(PublicKey, Account);
 		Account->AccountData = AccountData;
 		PublicKeys.Add(Account->AccountData.PublicKey);
 	}
@@ -356,10 +419,22 @@ bool USolanaWallet::LockWallet(bool bSaveWallet)
 	return true;
 }
 
-void USolanaWallet::WipeWallet()
+bool USolanaWallet::WipeWallet()
 {
+	// The DISK wipe comes first, and a failure aborts before anything in memory is touched
+	// (review pass 3 P1): the old order destroyed the in-memory keys, ignored DeleteGameInSlot's
+	// result and broadcast OnWalletWiped — so a permissions/I-O failure left the encrypted file
+	// recoverable on disk while every caller was told it was gone. Failing here leaves the
+	// wallet fully intact and the wipe retryable.
+	if (!SaveSlotName.IsEmpty() && DoesWalletSaveExist())
+	{
+		if (!DeleteSaveInSlot(USolanaWalletManager::GetSlotNamePath(SaveSlotName)))
+		{
+			return false;
+		}
+	}
+
 	LockWallet(false);
-	UGameplayStatics::DeleteGameInSlot(USolanaWalletManager::GetSlotNamePath(SaveSlotName), 0);
 	// A wiped wallet is EMPTY. LockWallet strips key material but keeps the accounts registered,
 	// so without this the next import landed at index 1 behind a keyless ghost of the old account
 	// at index 0 - which consumers reading "the wallet's account" then picked, displaying the old
@@ -375,6 +450,7 @@ void USolanaWallet::WipeWallet()
 	CurrentPassword.Empty();
 	bLocked = false;
 	OnWalletWiped.Broadcast(this);
+	return true;
 }
 
 bool USolanaWallet::IsWalletLocked() const
