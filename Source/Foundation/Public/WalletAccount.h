@@ -21,7 +21,7 @@ Contributers: Riccardo Torrisi, Federico Arona
 #include "SolanaWallet.h"
 #include "SolanaUtils/Account.h"
 #include "SolanaUtils/Wallet.h"
-#include "SolanaUtils/Utils/Types.h"
+#include "SolanaUtils/Utils/SolanaTypes.h"
 #include "WalletAccount.generated.h"
 
 class UTokenAccount;

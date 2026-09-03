@@ -57,7 +57,7 @@ void UWalletAccount::UpdateTokenAccounts()
 	request->Callback.BindLambda([this](FJsonObject& data)
 	{
 		TokenAccounts.Empty();
-		if(TSharedPtr<FJsonObject> result = data.GetObjectField("result"))
+		if(TSharedPtr<FJsonObject> result = data.GetObjectField(TEXT("result")))
 		{
 			FTokenAccountArrayJson jsonData;
 			FJsonObjectConverter::JsonObjectToUStruct(result.ToSharedRef(), &jsonData);

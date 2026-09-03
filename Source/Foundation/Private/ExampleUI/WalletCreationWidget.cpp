@@ -98,15 +98,27 @@ void UWalletCreationWidget::OnDerivationPathSelected(const FDerivationPath& Path
 void UWalletCreationWidget::OnPasswordConfirmed(const FString& Password)
 {
 	CreatePasswordWidget->OnPasswordConfirmed.RemoveDynamic(this, &UWalletCreationWidget::OnPasswordConfirmed);
-	
-	SolanaWallet->SetPassword(Password);
-	
+
+	// Both writes are load-bearing: SetPassword persists the (still account-less) wallet, and the
+	// final SaveWallet persists the generated account. Broadcasting OnWalletCreated after either
+	// failed reported "wallet created" for a wallet that does not exist on disk (review pass 2) -
+	// the player's next launch would find nothing to unlock.
+	if (!SolanaWallet->SetPassword(Password))
+	{
+		OnWalletCreationFailed.Broadcast();
+		return;
+	}
+
 	if (SolanaWallet->GetAccounts().IsEmpty())
 	{
 		SolanaWallet->GenerateNewAccount();
 	}
-	
-	SolanaWallet->SaveWallet();
+
+	if (!SolanaWallet->SaveWallet())
+	{
+		OnWalletCreationFailed.Broadcast();
+		return;
+	}
 	OnWalletCreated.Broadcast();
 }
 

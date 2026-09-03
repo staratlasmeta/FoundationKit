@@ -165,8 +165,13 @@ public:
 	bool UnlockWallet(FString Password, FText& FailReason);
 
 	// Lock the wallet, deleting mnemonic and private keys from memory.
+	// Returns whether the wallet is locked when the call returns. With bSaveWallet the lock is
+	// fail-closed: if the save does not land (no password, no slot, RNG/KDF/cipher/disk failure)
+	// this returns false and the wallet stays UNLOCKED with all key material intact - callers must
+	// not transition as though a lock happened. LockWallet(false) always locks, deliberately
+	// discarding unsaved state. Calling on an already-locked wallet returns true.
 	UFUNCTION(BlueprintCallable, Category="Wallet")
-	void LockWallet(bool bSaveWallet);
+	bool LockWallet(bool bSaveWallet);
 
 	// Called the wallet get locked.
 	DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnWalletLocked, USolanaWallet*, Wallet);
@@ -179,8 +184,12 @@ public:
 	FOnWalletUnlocked OnWalletUnlocked;
 
 	// Wipe the wallet from both memory and disk.
+	// Returns whether the wipe actually happened. The durable file is deleted FIRST: if the disk
+	// delete fails (permissions, I/O), this returns false with the wallet fully intact and
+	// retryable — the old behavior destroyed the in-memory state, ignored the delete result and
+	// broadcast OnWalletWiped, telling every caller a still-recoverable file was gone.
 	UFUNCTION(BlueprintCallable, Category="Wallet")
-	void WipeWallet();
+	bool WipeWallet();
 
 	// Called when the wallet get wiped;
 	DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnWalletWiped, USolanaWallet*, Wallet);
@@ -265,7 +274,39 @@ public:
 	UFUNCTION(BlueprintCallable)
 	static void ClipboardCopy(FString String);
 
+	/**
+	 * A slot-existence probe that keeps "not found" distinct from "storage error". The boolean
+	 * DoesSaveGameExist collapses the two, and every destructive decision here must fail closed
+	 * on the error case rather than treat it as absence (PR #5 review pass 4).
+	 */
+	enum class ESlotProbeResult : uint8
+	{
+		Exists, // a save occupies the slot (including a corrupt one - it still occupies it)
+		Absent, // the storage layer positively reports no save
+		Error   // the storage layer could not answer - nothing destructive may proceed
+	};
+
+#if WITH_DEV_AUTOMATION_TESTS
+	/**
+	 * TEST-ONLY storage-failure seams, compiled out of Shipping builds entirely (review pass 4:
+	 * a process-global mutable hook on the production surface would let any runtime caller make
+	 * a save/wipe lie). Null in normal operation; tests bind and MUST restore via ON_SCOPE_EXIT.
+	 */
+	static TFunction<bool(const FString& SlotNamePath)> StorageDeleteOverride;
+	static TFunction<bool(USaveGame* SaveData, const FString& SlotNamePath)> StorageWriteOverride;
+	static TFunction<ESlotProbeResult(const FString& SlotNamePath)> StorageExistsOverride;
+#endif
+
 private:
+
+	/** UGameplayStatics::DeleteGameInSlot / SaveGameToSlot / the existence probe, behind the
+	 *  test seams above (in non-shipping builds) and ISaveGameSystem otherwise. */
+	static bool DeleteSaveInSlot(const FString& SlotNamePath);
+	static bool WriteSaveToSlot(USaveGame* SaveData, const FString& SlotNamePath);
+	static ESlotProbeResult ProbeSlot(const FString& SlotNamePath);
+
+	/** Rekey the owning manager's registry after a successful slot change (review pass 4). */
+	void NotifyManagerOfSlotChange(const FString& OldSlotName);
 
 	bool bLocked = false;
 

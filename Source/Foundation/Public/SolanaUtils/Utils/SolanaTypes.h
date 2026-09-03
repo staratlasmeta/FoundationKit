@@ -18,7 +18,7 @@ Contributers: Daniele Calanna, Riccardo Torrisi, Federico Arona
 */
 #pragma once
 
-#include "Types.generated.h"
+#include "SolanaTypes.generated.h"
 
 // |  ENT  | CS | ENT+CS |  MS  |
 // +-------+----+--------+------+

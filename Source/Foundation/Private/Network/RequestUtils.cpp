@@ -21,7 +21,7 @@ Author: Jon Sawler
 #include "JsonObjectConverter.h"
 #include "Network/RequestManager.h"
 #include "Misc/MessageDialog.h"
-#include "SolanaUtils/Utils/Types.h"
+#include "SolanaUtils/Utils/SolanaTypes.h"
 
 static FText ErrorTitle = FText::FromString("Error");
 static FText InfoTitle = FText::FromString("Info");
@@ -40,9 +40,9 @@ FRequestData* FRequestUtils::RequestAccountInfo(const FString& pubKey)
 FAccountInfoJson FRequestUtils::ParseAccountInfoResponse(const FJsonObject& data)
 {
 	FAccountInfoJson jsonData;
-	if(TSharedPtr<FJsonObject> result = data.GetObjectField("result"))
+	if(TSharedPtr<FJsonObject> result = data.GetObjectField(TEXT("result")))
 	{
-		const TSharedPtr<FJsonObject> resultData = result->GetObjectField("value");
+		const TSharedPtr<FJsonObject> resultData = result->GetObjectField(TEXT("value"));
 
 		FString OutputString;
 		TSharedRef< TJsonWriter<> > Writer = TJsonWriterFactory<>::Create(&OutputString);
@@ -73,7 +73,7 @@ FRequestData* FRequestUtils::RequestAccountBalance(const FString& pubKey)
 double FRequestUtils::ParseAccountBalanceResponse(const FJsonObject& data)
 {
 	FBalanceResultJson jsonData;
-	if(TSharedPtr<FJsonObject> result = data.GetObjectField("result"))
+	if(TSharedPtr<FJsonObject> result = data.GetObjectField(TEXT("result")))
 	{
 		FJsonObjectConverter::JsonObjectToUStruct(result.ToSharedRef(), &jsonData);
 		return jsonData.value;
@@ -118,7 +118,7 @@ FRequestData* FRequestUtils::RequestAllTokenAccounts(const FString& pubKey, cons
 FTokenAccountArrayJson FRequestUtils::ParseAllTokenAccountsResponse(const FJsonObject& data)
 {
 	FTokenAccountArrayJson jsonData;
-	if(TSharedPtr<FJsonObject> result = data.GetObjectField("result"))
+	if(TSharedPtr<FJsonObject> result = data.GetObjectField(TEXT("result")))
 	{
 		FJsonObjectConverter::JsonObjectToUStruct(result.ToSharedRef(), &jsonData);
 	}
@@ -139,17 +139,17 @@ FRequestData* FRequestUtils::RequestProgramAccounts(const FString& programID, co
 TArray<FProgramAccountJson> FRequestUtils::ParseProgramAccountsResponse(const FJsonObject& data)
 {
 	TArray<FProgramAccountJson> list;
-	TArray<TSharedPtr<FJsonValue>> dataArray = data.GetArrayField("result");
+	TArray<TSharedPtr<FJsonValue>> dataArray = data.GetArrayField(TEXT("result"));
 	for(const TSharedPtr<FJsonValue> entry:  dataArray )
 	{
 		const TSharedPtr<FJsonObject> entryObject = entry->AsObject();
-		if( TSharedPtr<FJsonObject> account = entryObject->GetObjectField("account") )
+		if( TSharedPtr<FJsonObject> account = entryObject->GetObjectField(TEXT("account")) )
 		{
 			FProgramAccountJson accountData;
 			FJsonObjectConverter::JsonObjectToUStruct( account.ToSharedRef() , &accountData);
 			list.Add(accountData);
 		}
-		FString pubKey = entryObject->GetStringField("pubkey");
+		FString pubKey = entryObject->GetStringField(TEXT("pubkey"));
 	}
 	
 	return list;
@@ -180,9 +180,9 @@ FRequestData* FRequestUtils::RequestMultipleAccounts(const TArray<FString>& pubK
 TArray<FAccountInfoJson> FRequestUtils::ParseMultipleAccountsResponse(const FJsonObject& data)
 {
 	TArray<FAccountInfoJson> jsonData;
-	if(TSharedPtr<FJsonObject> result = data.GetObjectField("result"))
+	if(TSharedPtr<FJsonObject> result = data.GetObjectField(TEXT("result")))
 	{
-		FJsonObjectConverter::JsonArrayToUStruct( result->GetArrayField("value") , &jsonData);
+		FJsonObjectConverter::JsonArrayToUStruct( result->GetArrayField(TEXT("value")) , &jsonData);
 	}
 	return jsonData;
 }
@@ -200,7 +200,7 @@ FRequestData* FRequestUtils::SendTransaction(const FString& transaction)
 
 FString FRequestUtils::ParseTransactionResponse(const FJsonObject& data)
 {
-	return data.GetStringField("result");
+	return data.GetStringField(TEXT("result"));
 }
 
 FRequestData* FRequestUtils::RequestBlockHash()
@@ -217,10 +217,10 @@ FRequestData* FRequestUtils::RequestBlockHash()
 FString FRequestUtils::ParseBlockHashResponse(const FJsonObject& data)
 {
 	FString hash;
-	if(TSharedPtr<FJsonObject> result = data.GetObjectField("result"))
+	if(TSharedPtr<FJsonObject> result = data.GetObjectField(TEXT("result")))
 	{
-		const TSharedPtr<FJsonObject> value = result->GetObjectField("value");
-		hash = value->GetStringField("blockhash");
+		const TSharedPtr<FJsonObject> value = result->GetObjectField(TEXT("value"));
+		hash = value->GetStringField(TEXT("blockhash"));
 	}
 	return hash;
 }
@@ -239,10 +239,10 @@ FRequestData* FRequestUtils::GetTransactionFeeAmount(const FString& transaction)
 int FRequestUtils::ParseTransactionFeeAmountResponse(const FJsonObject& data)
 {
 	int fee = 0;
-	if(TSharedPtr<FJsonObject> result = data.GetObjectField("result"))
+	if(TSharedPtr<FJsonObject> result = data.GetObjectField(TEXT("result")))
 	{
-		const TSharedPtr<FJsonObject> value = result->GetObjectField("value");
-		fee = value->GetNumberField("value");
+		const TSharedPtr<FJsonObject> value = result->GetObjectField(TEXT("value"));
+		fee = value->GetNumberField(TEXT("value"));
 	}
 	return fee;
 }
@@ -260,10 +260,10 @@ FRequestData* FRequestUtils::RequestAirDrop(const FString& pubKey)
 
 void FRequestUtils::DisplayError(const FString& error)
 {
-	FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(error), &ErrorTitle);
+	FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(error), ErrorTitle);
 }
 
 void FRequestUtils::DisplayInfo(const FString& info)
 {
-	FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(info), &InfoTitle);
+	FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(info), InfoTitle);
 }
