@@ -133,6 +133,15 @@ bool USolanaWallet::SetSaveSlotName(FString NewSaveSlotName)
 	if (SaveSlotName == NewSaveSlotName) { return false; }
 	if (NewSaveSlotName.IsEmpty()) { return false; }
 
+	// Registry preflight (review pass 5 P1), before ANY disk or object-state mutation: if the
+	// owning manager already maps NewSaveSlotName to a different live wallet, refuse. The disk
+	// probes below cannot see a registered-but-unsaved wallet (no file yet), and adopting a
+	// registered wallet's save would leave two objects able to write the same file.
+	if (const USolanaWalletManager* Manager = GetTypedOuter<USolanaWalletManager>())
+	{
+		if (!Manager->CanRekeyWallet(NewSaveSlotName, this)) { return false; }
+	}
+
 	// Probe BOTH slots up front, with not-found kept distinct from storage error (review
 	// pass 4): the boolean DoesSaveGameExist cannot tell "absent" from "the storage layer could
 	// not answer", and misreading an errored probe as absence here either loses the durable

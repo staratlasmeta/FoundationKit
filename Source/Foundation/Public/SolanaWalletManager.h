@@ -65,6 +65,14 @@ public:
 	 */
 	void NotifyWalletSlotChanged(const FString& OldSlotName, USolanaWallet* Wallet);
 
+	/**
+	 * Registry preflight for a slot change (PR #5 review pass 5): true unless NewSlotName is
+	 * already mapped to a DIFFERENT valid wallet. SetSaveSlotName asks this before touching disk
+	 * or object state, so a move or adopt can never land two live objects on one file, and the
+	 * rekey above never has to replace a stranger's entry.
+	 */
+	bool CanRekeyWallet(const FString& NewSlotName, const USolanaWallet* Wallet) const;
+
 	UFUNCTION(BlueprintCallable)
 	const TMap<FString, USolanaWallet*>& GetAllRegisteredWallets() const;
 

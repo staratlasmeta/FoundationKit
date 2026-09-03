@@ -638,6 +638,14 @@ namespace
 	{
 		return UGameplayStatics::DoesSaveGameExist(USolanaWalletManager::GetSlotNamePath(Slot), 0);
 	}
+
+	/** The at-rest encrypted blob of a slot (empty when absent), for byte-exact "unchanged" checks. */
+	TArray<uint8> SlotBytes(const FString& Slot)
+	{
+		const UWalletSaveData* Raw = Cast<UWalletSaveData>(
+			UGameplayStatics::LoadGameFromSlot(USolanaWalletManager::GetSlotNamePath(Slot), 0));
+		return Raw ? Raw->Data : TArray<uint8>();
+	}
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
@@ -909,11 +917,14 @@ bool FFoundationWalletManagerRekeyTest::RunTest(const FString& Parameters)
 	using namespace FoundationSecurityTestHelpers;
 	const FString SlotA = UniqueSlot(TEXT("MgrA"));
 	const FString SlotB = UniqueSlot(TEXT("MgrB"));
-	ON_SCOPE_EXIT { DeleteSlot(SlotA); DeleteSlot(SlotB); };
+	const FString SlotC = UniqueSlot(TEXT("MgrC"));
+	const FString SlotD = UniqueSlot(TEXT("MgrD"));
+	ON_SCOPE_EXIT { DeleteSlot(SlotA); DeleteSlot(SlotB); DeleteSlot(SlotC); DeleteSlot(SlotD); };
 
 	// The manager's ClassWithin is GameInstance; no world is needed for the registry itself.
 	UGameInstance* GI = NewObject<UGameInstance>(GEngine);
 	USolanaWalletManager* Manager = NewObject<USolanaWalletManager>(GI);
+	const TMap<FString, USolanaWallet*>& Registered = Manager->GetAllRegisteredWallets();
 
 	USolanaWallet* Wallet = Manager->GetOrCreateWallet(SlotA);
 	if (!TestNotNull(TEXT("manager created the wallet"), Wallet)) { return false; }
@@ -921,20 +932,87 @@ bool FFoundationWalletManagerRekeyTest::RunTest(const FString& Parameters)
 	Wallet->GenerateMnemonic(Mnemonic);
 	Wallet->GenerateNewAccount();
 	TestTrue(TEXT("persisted"), Wallet->SetPassword(TEXT("manager-move-pass")));
+	const FString MnemonicA = Wallet->GetMnemonicString();
+	const TArray<FString> KeysA = Wallet->GetPublicKeys();
+	const TArray<uint8> FileA = SlotBytes(SlotA);
+	TestTrue(TEXT("A has a non-empty file"), FileA.Num() > 0);
 
-	TestTrue(TEXT("move A->B succeeds"), Wallet->SetSaveSlotName(SlotB));
+	// ---- Refusal 1 (review pass 5 P1): the target slot is REGISTERED but not yet SAVED. No file
+	// exists at B, so the disk probes alone see a free slot, and the old rekey's TMap::Add would
+	// have evicted B - leaving A and B both able to write B's file.
+	USolanaWallet* WalletB = Manager->GetOrCreateWallet(SlotB);
+	if (!TestNotNull(TEXT("manager created B"), WalletB)) { return false; }
+	TestTrue(TEXT("B is a different object"), WalletB != Wallet);
+	FString MnemonicSeedB;
+	WalletB->GenerateMnemonic(MnemonicSeedB);
+	WalletB->GenerateNewAccount();
+	TestFalse(TEXT("B is live but UNSAVED (no file)"), SlotExists(SlotB));
+	const FString MnemonicB = WalletB->GetMnemonicString();
+	const TArray<FString> KeysB = WalletB->GetPublicKeys();
+	TestEqual(TEXT("two registered wallets"), Manager->GetRegisteredWalletCount(), 2);
 
-	// The registry must follow the move: no stale A entry, B resolves to the SAME object, and
-	// GetOrCreateWallet(B) must not mint a duplicate wallet for the same file.
-	const TMap<FString, USolanaWallet*>& Registered = Manager->GetAllRegisteredWallets();
+	TestFalse(TEXT("move onto a registered-but-unsaved wallet is REFUSED"), Wallet->SetSaveSlotName(SlotB));
+	// Mappings unchanged.
+	TestEqual(TEXT("A still registered at A"), Registered.FindRef(SlotA), Wallet);
+	TestEqual(TEXT("B still registered at B"), Registered.FindRef(SlotB), WalletB);
+	TestEqual(TEXT("still two registered wallets"), Manager->GetRegisteredWalletCount(), 2);
+	// Objects unchanged.
+	TestEqual(TEXT("A's slot name untouched"), Wallet->GetSaveSlotName(), SlotA);
+	TestEqual(TEXT("B's slot name untouched"), WalletB->GetSaveSlotName(), SlotB);
+	// Key state unchanged.
+	TestEqual(TEXT("A's mnemonic untouched"), Wallet->GetMnemonicString(), MnemonicA);
+	TestTrue(TEXT("A's keys untouched"), Wallet->GetPublicKeys() == KeysA);
+	TestFalse(TEXT("A still unlocked"), Wallet->IsWalletLocked());
+	TestEqual(TEXT("B's mnemonic untouched"), WalletB->GetMnemonicString(), MnemonicB);
+	TestTrue(TEXT("B's keys untouched"), WalletB->GetPublicKeys() == KeysB);
+	TestFalse(TEXT("B still unlocked"), WalletB->IsWalletLocked());
+	// Files unchanged.
+	TestTrue(TEXT("A's file byte-identical"), SlotBytes(SlotA) == FileA);
+	TestFalse(TEXT("no file appeared at B"), SlotExists(SlotB));
+
+	// ---- Refusal 2: an EMPTY registered wallet adopting a registered wallet's PERSISTED save.
+	// The disk sees "adopt an existing file"; the registry sees a live owner. Adopting would
+	// orphan B in the manager and leave two objects on one file.
+	TestTrue(TEXT("B persisted"), WalletB->SetPassword(TEXT("manager-move-pass-b")));
+	const TArray<uint8> FileB = SlotBytes(SlotB);
+	TestTrue(TEXT("B has a non-empty file"), FileB.Num() > 0);
+	USolanaWallet* WalletC = Manager->GetOrCreateWallet(SlotC);
+	if (!TestNotNull(TEXT("manager created C"), WalletC)) { return false; }
+	TestEqual(TEXT("three registered wallets"), Manager->GetRegisteredWalletCount(), 3);
+	TestEqual(TEXT("C is empty"), WalletC->GetAccounts().Num(), 0);
+
+	TestFalse(TEXT("adopting a registered wallet's save is REFUSED"), WalletC->SetSaveSlotName(SlotB));
+	TestEqual(TEXT("A still at A"), Registered.FindRef(SlotA), Wallet);
+	TestEqual(TEXT("B still at B"), Registered.FindRef(SlotB), WalletB);
+	TestEqual(TEXT("C still at C"), Registered.FindRef(SlotC), WalletC);
+	TestEqual(TEXT("still three registered wallets"), Manager->GetRegisteredWalletCount(), 3);
+	TestEqual(TEXT("C's slot name untouched"), WalletC->GetSaveSlotName(), SlotC);
+	TestEqual(TEXT("C adopted nothing"), WalletC->GetAccounts().Num(), 0);
+	TestEqual(TEXT("C has no display keys"), WalletC->GetPublicKeys().Num(), 0);
+	TestFalse(TEXT("C not locked by a half-adopt"), WalletC->IsWalletLocked());
+	TestEqual(TEXT("B's mnemonic untouched after adopt attempt"), WalletB->GetMnemonicString(), MnemonicB);
+	TestTrue(TEXT("B's keys untouched after adopt attempt"), WalletB->GetPublicKeys() == KeysB);
+	TestFalse(TEXT("B still unlocked after adopt attempt"), WalletB->IsWalletLocked());
+	TestTrue(TEXT("B's file byte-identical"), SlotBytes(SlotB) == FileB);
+	TestTrue(TEXT("A's file byte-identical after adopt attempt"), SlotBytes(SlotA) == FileA);
+	TestFalse(TEXT("no file appeared at C"), SlotExists(SlotC));
+
+	// ---- A move to a FREE slot still rekeys (pass 4 behaviour): no stale A entry, D resolves to
+	// the SAME object, GetOrCreateWallet(D) mints no duplicate, and the neighbours are untouched.
+	TestTrue(TEXT("move A->D succeeds"), Wallet->SetSaveSlotName(SlotD));
 	TestFalse(TEXT("old key gone from the registry"), Registered.Contains(SlotA));
-	TestEqual(TEXT("new key maps to the same object"), Registered.FindRef(SlotB), Wallet);
+	TestEqual(TEXT("new key maps to the same object"), Registered.FindRef(SlotD), Wallet);
 	TestEqual(TEXT("GetOrCreateWallet(new) returns the SAME object"),
-		Manager->GetOrCreateWallet(SlotB), Wallet);
-	TestEqual(TEXT("no duplicate registration"), Manager->GetRegisteredWalletCount(), 1);
+		Manager->GetOrCreateWallet(SlotD), Wallet);
+	TestEqual(TEXT("no duplicate registration"), Manager->GetRegisteredWalletCount(), 3);
+	TestEqual(TEXT("B unaffected by A's move"), Registered.FindRef(SlotB), WalletB);
+	TestEqual(TEXT("C unaffected by A's move"), Registered.FindRef(SlotC), WalletC);
+	TestTrue(TEXT("B's file unaffected by A's move"), SlotBytes(SlotB) == FileB);
 
 	Manager->UnregisterWallet(Wallet);
-	TestEqual(TEXT("unregister removes the moved wallet"), Manager->GetRegisteredWalletCount(), 0);
+	TestEqual(TEXT("unregister removes only the moved wallet"), Manager->GetRegisteredWalletCount(), 2);
+	TestEqual(TEXT("B survives A's unregister"), Registered.FindRef(SlotB), WalletB);
+	TestEqual(TEXT("C survives A's unregister"), Registered.FindRef(SlotC), WalletC);
 	return true;
 }
 

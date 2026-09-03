@@ -196,12 +196,22 @@ void USolanaWalletManager::UnregisterWallet(USolanaWallet* Wallet)
 
 	const FString& CurrentSaveSlotName = Wallet->GetSaveSlotName();
 	if (!ensureAlways(!CurrentSaveSlotName.IsEmpty())) { return; }
-	if (!ensureAlways(Wallets.Contains(CurrentSaveSlotName)))
+	// Identity-checked: removing by NAME alone would let an unregistered object evict whichever
+	// wallet happens to own that slot (review pass 5).
+	if (!ensureAlways(Wallets.FindRef(CurrentSaveSlotName) == Wallet))
 	{
 		return;
 	}
 
-	Wallets.Remove(Wallet->GetSaveSlotName());
+	Wallets.Remove(CurrentSaveSlotName);
+}
+
+bool USolanaWalletManager::CanRekeyWallet(const FString& NewSlotName, const USolanaWallet* Wallet) const
+{
+	if (NewSlotName.IsEmpty()) { return false; }
+	USolanaWallet* const* Existing = Wallets.Find(NewSlotName);
+	if (!Existing || !IsValid(*Existing)) { return true; } // free, or a dead entry we may replace
+	return *Existing == Wallet;
 }
 
 void USolanaWalletManager::NotifyWalletSlotChanged(const FString& OldSlotName, USolanaWallet* Wallet)
@@ -213,8 +223,21 @@ void USolanaWalletManager::NotifyWalletSlotChanged(const FString& OldSlotName, U
 	const bool bWasRegistered = !OldSlotName.IsEmpty() && Wallets.FindRef(OldSlotName) == Wallet;
 	if (!bWasRegistered) { return; }
 
-	Wallets.Remove(OldSlotName);
 	const FString& NewSlotName = Wallet->GetSaveSlotName();
+	if (!CanRekeyWallet(NewSlotName, Wallet))
+	{
+		// Unreachable when the caller preflighted (SetSaveSlotName does). Never REPLACE a live
+		// entry: TMap::Add would silently evict a different wallet and leave two objects able to
+		// write the same file (review pass 5 P1). The moved wallet is dropped from the registry
+		// instead of evicting the resident one; the caller gets a loud log.
+		UE_LOG(LogTemp, Error,
+			TEXT("NotifyWalletSlotChanged: slot '%s' is already registered to another wallet; '%s' left unregistered."),
+			*NewSlotName, *OldSlotName);
+		Wallets.Remove(OldSlotName);
+		return;
+	}
+
+	Wallets.Remove(OldSlotName);
 	if (!NewSlotName.IsEmpty())
 	{
 		Wallets.Add(NewSlotName, Wallet);
